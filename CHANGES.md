@@ -9,7 +9,9 @@
 - FIX
   - バグ修正
 
-## develop
+## 2026.2.0
+
+**リリース日**: 2026-12-18
 
 - [ADD] f32 の PCM を入出力できるようにする
   - `Encoder::new_f32` / `Encoder::encode_f32` を追加する
