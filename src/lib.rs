@@ -89,6 +89,43 @@ const ENCODE_BUF_SIZE: usize = 4096;
 // 48 kHz では理論上 48000 × 0.12 = 5760 フレームまであり得るため、少なくともその値を確保する。
 const DECODE_BUF_FRAMES: usize = 5760;
 
+/// 入出力 PCM のサンプル形式
+///
+/// エンコーダーの入力とデコーダーの出力で使う。公開 API はメソッドで分け、この列挙は内部だけが持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleFormat {
+    /// 符号付き 16bit 整数
+    I16,
+    /// 32bit 浮動小数
+    F32,
+}
+
+impl SampleFormat {
+    /// 1 サンプルのバイト数
+    fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::I16 => size_of::<i16>(),
+            Self::F32 => size_of::<f32>(),
+        }
+    }
+
+    /// AudioStreamBasicDescription の mBitsPerChannel
+    fn bits_per_channel(self) -> u32 {
+        match self {
+            Self::I16 => 16,
+            Self::F32 => 32,
+        }
+    }
+
+    /// インターリーブされたリニア PCM の mFormatFlags
+    fn pcm_format_flags(self) -> u32 {
+        match self {
+            Self::I16 => sys::kAudioFormatFlagIsSignedInteger | sys::kAudioFormatFlagIsPacked,
+            Self::F32 => sys::kAudioFormatFlagIsFloat | sys::kAudioFormatFlagIsPacked,
+        }
+    }
+}
+
 /// `AudioStreamBasicDescription` を全フィールド明示のゼロで初期化する（`zeroed().assume_init()` に依存しない）。
 #[cfg(target_os = "macos")]
 pub(crate) fn audio_stream_basic_description_zeroed() -> sys::AudioStreamBasicDescription {
@@ -250,14 +287,20 @@ pub struct Encoder {
     converter: sys::AudioConverterRef,
     /// エンコーダーに設定されたチャンネル数
     channels: usize,
-    /// まだエンコードされていない PCM サンプルのバッファ（インターリーブ形式）
+    /// 入力 PCM のサンプル形式
+    sample_format: SampleFormat,
+    /// まだエンコードされていない i16 PCM（インターリーブ形式）
     pcm_buf: Vec<i16>,
+    /// まだエンコードされていない f32 PCM（インターリーブ形式）
+    pcm_f32: Vec<f32>,
     /// エンコード済みフレームのキュー（next_frame() で取り出される）
     encoded_frames: VecDeque<EncodedFrame>,
     /// finish() が呼ばれたかどうか
     eos: bool,
-    /// コールバックで mData が NULL の場合に使用する一時バッファ
+    /// i16 入力で、変換器バッファを使わないときに渡す一時バッファ
     scratch_buf: Vec<i16>,
+    /// f32 入力で、変換器バッファを使わないときに渡す一時バッファ
+    scratch_f32: Vec<f32>,
 }
 
 #[cfg(target_os = "macos")]
@@ -265,8 +308,20 @@ impl Encoder {
     /// エンコーダーインスタンスを生成する
     ///
     /// AudioConverterNew で入力（PCM）→ 出力（圧縮フォーマット）のコンバーターを作成し、
-    /// 各種プロパティを設定する。
+    /// 各種プロパティを設定する。入力は i16 のインターリーブ PCM。
     pub fn new(config: EncoderConfig) -> Result<Self, Error> {
+        Self::with_format(config, SampleFormat::I16)
+    }
+
+    /// f32 のインターリーブ PCM を入力にするエンコーダーを生成する
+    ///
+    /// 入力のサンプル形式以外は [`Encoder::new`] と同じ。PCM は [`Encoder::encode_f32`] で渡す。
+    pub fn new_f32(config: EncoderConfig) -> Result<Self, Error> {
+        Self::with_format(config, SampleFormat::F32)
+    }
+
+    /// サンプル形式を指定してエンコーダーを生成する
+    fn with_format(config: EncoderConfig, sample_format: SampleFormat) -> Result<Self, Error> {
         if config.sample_rate == 0 {
             return Err(Error {
                 status: -50, // paramErr
@@ -282,25 +337,24 @@ impl Encoder {
 
         let channels = config.channels as usize;
         let sample_rate = config.sample_rate as sys::Float64;
-        // PCM の 1 フレームあたりのバイト数 = チャンネル数 × サンプルサイズ (i16 = 2 bytes)
-        let bytes_per_frame = (channels * size_of::<i16>()) as sys::UInt32;
+        // PCM の 1 フレームあたりのバイト数 = チャンネル数 × サンプルサイズ
+        let bytes_per_frame = (channels * sample_format.bytes_per_sample()) as sys::UInt32;
 
         unsafe {
-            // 入力フォーマット: リニア PCM (i16, インターリーブ)
+            // 入力フォーマット: リニア PCM (インターリーブ。i16 または f32)
             let mut input_format = audio_stream_basic_description_zeroed();
             // 出力フォーマット: 圧縮コーデック（コーデック種別に応じて設定）
             let mut output_format = audio_stream_basic_description_zeroed();
 
             input_format.mSampleRate = sample_rate;
             input_format.mFormatID = sys::kAudioFormatLinearPCM;
-            input_format.mFormatFlags =
-                sys::kAudioFormatFlagIsSignedInteger | sys::kAudioFormatFlagIsPacked;
+            input_format.mFormatFlags = sample_format.pcm_format_flags();
             // PCM では mBytesPerPacket = mBytesPerFrame（1 パケット = 1 フレーム）
             input_format.mBytesPerPacket = bytes_per_frame;
             input_format.mFramesPerPacket = 1;
             input_format.mBytesPerFrame = bytes_per_frame;
             input_format.mChannelsPerFrame = channels as sys::UInt32;
-            input_format.mBitsPerChannel = 16; // i16 = 16 bits per sample
+            input_format.mBitsPerChannel = sample_format.bits_per_channel();
 
             // コーデック固有の出力フォーマット設定
             match config.codec {
@@ -341,10 +395,13 @@ impl Encoder {
             let encoder = Self {
                 converter,
                 channels,
+                sample_format,
                 pcm_buf: Vec::new(),
+                pcm_f32: Vec::new(),
                 encoded_frames: VecDeque::new(),
                 eos: false,
                 scratch_buf: Vec::new(),
+                scratch_f32: Vec::new(),
             };
 
             // ビットレート制御モード設定
@@ -420,12 +477,53 @@ impl Encoder {
     /// インターリーブ形式の i16 PCM データを受け取り、内部バッファに蓄積する。
     /// 十分なサンプルが蓄積されると AudioConverter がエンコードを実行する。
     /// エンコード結果は [`Encoder::next_frame()`] で取得できる。
+    ///
+    /// [`Encoder::finish`] の後に呼ぶと、入力をバッファへ追加せず [`Error`] を返す。
+    /// 終端後の変換器は追加入力からフレームを生成しないため。
+    /// [`Encoder::new_f32`] で作ったエンコーダーに対して呼ぶと [`Error`] を返す。
     pub fn encode(&mut self, pcm: &[i16]) -> Result<(), Error> {
-        self.pcm_buf.extend_from_slice(pcm);
-        while let Some(frame) = self.encode_impl()? {
-            self.encoded_frames.push_back(frame);
+        if self.sample_format != SampleFormat::I16 {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Encoder::encode(sample format)",
+            });
         }
-        Ok(())
+        if self.eos {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Encoder::encode(finished)",
+            });
+        }
+        self.pcm_buf.extend_from_slice(pcm);
+        self.push_encoded()
+    }
+
+    /// インターリーブ形式の f32 PCM をエンコードする
+    ///
+    /// [`Encoder::new_f32`] で作ったエンコーダーに対して使う。
+    /// サンプル数はチャンネル数の倍数でなければならない。
+    /// [`Encoder::finish`] の後に呼ぶと、入力をバッファへ追加せず [`Error`] を返す。
+    pub fn encode_f32(&mut self, pcm: &[f32]) -> Result<(), Error> {
+        if self.sample_format != SampleFormat::F32 {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Encoder::encode_f32(sample format)",
+            });
+        }
+        if self.eos {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Encoder::encode_f32(finished)",
+            });
+        }
+        if !pcm.len().is_multiple_of(self.channels) {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Encoder::encode_f32(alignment)",
+            });
+        }
+        self.pcm_f32.extend_from_slice(pcm);
+        self.push_encoded()
     }
 
     /// エンコーダーに、これ以上データが来ないことを伝える
@@ -434,10 +532,82 @@ impl Encoder {
     /// 残りのエンコード結果は [`Encoder::next_frame()`] で取得できる。
     pub fn finish(&mut self) -> Result<(), Error> {
         self.eos = true;
+        self.push_encoded()
+    }
+
+    /// encode_impl が返すフレームをキューへ積む
+    fn push_encoded(&mut self) -> Result<(), Error> {
         while let Some(frame) = self.encode_impl()? {
             self.encoded_frames.push_back(frame);
         }
         Ok(())
+    }
+
+    /// 未エンコードのサンプル数（インターリーブ後の要素数）
+    fn pending_samples(&self) -> usize {
+        match self.sample_format {
+            SampleFormat::I16 => self.pcm_buf.len(),
+            SampleFormat::F32 => self.pcm_f32.len(),
+        }
+    }
+
+    /// 入力 PCM を変換器のバッファ、または自前バッファへコピーし、渡すポインタを返す
+    ///
+    /// `provided` が null でなく、かつ `capacity` が `size` 以上のときだけ `provided` へ書き込む。
+    ///
+    /// # Safety
+    ///
+    /// `provided` が null でない場合、少なくとも `capacity` バイトの書き込み可能な領域を指していること。
+    unsafe fn copy_input(
+        &mut self,
+        num_samples: usize,
+        provided: *mut c_void,
+        capacity: usize,
+        size: usize,
+    ) -> *mut c_void {
+        let use_scratch = provided.is_null() || capacity < size;
+        match self.sample_format {
+            SampleFormat::I16 => {
+                if use_scratch {
+                    self.scratch_buf.clear();
+                    self.scratch_buf
+                        .extend_from_slice(&self.pcm_buf[..num_samples]);
+                    self.scratch_buf.as_mut_ptr().cast()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts_mut(provided.cast::<i16>(), num_samples)
+                            .copy_from_slice(&self.pcm_buf[..num_samples]);
+                    }
+                    provided
+                }
+            }
+            SampleFormat::F32 => {
+                if use_scratch {
+                    self.scratch_f32.clear();
+                    self.scratch_f32
+                        .extend_from_slice(&self.pcm_f32[..num_samples]);
+                    self.scratch_f32.as_mut_ptr().cast()
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts_mut(provided.cast::<f32>(), num_samples)
+                            .copy_from_slice(&self.pcm_f32[..num_samples]);
+                    }
+                    provided
+                }
+            }
+        }
+    }
+
+    /// 提供済みの入力サンプルを捨てる
+    fn drain_input(&mut self, count: usize) {
+        match self.sample_format {
+            SampleFormat::I16 => {
+                self.pcm_buf.drain(0..count);
+            }
+            SampleFormat::F32 => {
+                self.pcm_f32.drain(0..count);
+            }
+        }
     }
 
     /// エンコード済みのフレームを取り出す
@@ -462,7 +632,7 @@ impl Encoder {
         output_buffer_list.mBuffers[0].mDataByteSize = encoded_data.len() as u32;
 
         // エンコード前のサンプル数を記録（エンコード後に消費されたサンプル数を計算するため）
-        let old_samples = self.pcm_buf.len() / self.channels;
+        let old_samples = self.pending_samples() / self.channels;
         let status = unsafe {
             sys::AudioConverterFillComplexBuffer(
                 self.converter,
@@ -473,13 +643,17 @@ impl Encoder {
                 std::ptr::null_mut(),
             )
         };
-        // コールバックが K_NO_MORE_INPUT を返した場合、入力データが不足している
-        if status == K_NO_MORE_INPUT {
-            return Ok(None);
-        }
-        Error::check(status, "AudioConverterFillComplexBuffer")?;
-
+        // コールバックがエラーを返しても、変換器は既に生成した出力を mDataByteSize に書いて返す。
+        // K_NO_MORE_INPUT のときも size を読み、出力がある場合はフレームとして返す。
+        // size が 0 のときだけ None にし、出力のない再入でループしないようにする。
         let size = output_buffer_list.mBuffers[0].mDataByteSize as usize;
+        if status == K_NO_MORE_INPUT {
+            if size == 0 {
+                return Ok(None);
+            }
+        } else {
+            Error::check(status, "AudioConverterFillComplexBuffer")?;
+        }
         if size == 0 {
             return Ok(None);
         }
@@ -492,7 +666,7 @@ impl Encoder {
         Ok(Some(EncodedFrame {
             data: encoded_data[..size].to_vec(),
             // 消費されたサンプル数 = エンコード前のサンプル数 - エンコード後の残りサンプル数
-            samples: old_samples - (self.pcm_buf.len() / self.channels),
+            samples: old_samples - (self.pending_samples() / self.channels),
         }))
     }
 
@@ -535,12 +709,12 @@ impl Encoder {
             // 要求されたパケット数分の PCM データがバッファにあるか確認する。
             // finish() が呼ばれていない場合はデータ不足として K_NO_MORE_INPUT を返す。
             // finish() 後は残りのデータで処理を続ける。
-            if !this.eos && this.pcm_buf.len() < need_samples {
+            if !this.eos && this.pending_samples() < need_samples {
                 *io_number_data_packets = 0;
                 return K_NO_MORE_INPUT;
             }
 
-            let max_packets = this.pcm_buf.len() / channels;
+            let max_packets = this.pending_samples() / channels;
             let max_packets_u32 = match u32::try_from(max_packets) {
                 Ok(v) => v,
                 Err(_) => {
@@ -560,7 +734,7 @@ impl Encoder {
                     return param_err;
                 }
             };
-            let bps = size_of::<i16>() as u32;
+            let bps = this.sample_format.bytes_per_sample() as u32;
             // バイト数 = パケット数 × チャンネル数 × サンプルサイズ
             let size = match packets.checked_mul(ch_u32).and_then(|x| x.checked_mul(bps)) {
                 Some(s) => s,
@@ -575,30 +749,25 @@ impl Encoder {
             // pcm_buf の先頭から必要なサンプル数分を AudioConverter のバッファにコピーする
             let num_samples = (size / bps) as usize;
             if num_samples > 0 {
-                if io_data.mBuffers[0].mData.is_null() {
-                    // AudioConverter が mData を NULL で渡す場合、コールバック側が
-                    // 自前バッファを提供する（AudioConverter.h の規約）。
-                    // scratch_buf にコピーしてそのポインタを mData にセットする。
-                    this.scratch_buf.clear();
-                    this.scratch_buf
-                        .extend_from_slice(&this.pcm_buf[..num_samples]);
-                    io_data.mBuffers[0].mData = this.scratch_buf.as_mut_ptr().cast();
-                } else {
-                    std::slice::from_raw_parts_mut(io_data.mBuffers[0].mData.cast(), num_samples)
-                        .copy_from_slice(&this.pcm_buf[..num_samples]);
-                }
+                // AudioConverter.h では、mData が NULL または mDataByteSize が 0 のバッファは空で、
+                // コールバックが自前のバッファを提供する。入口の mDataByteSize は容量なので、
+                // 容量が書き込み量未満のときは変換器のバッファへ書き込まない。
+                let capacity = io_data.mBuffers[0].mDataByteSize as usize;
+                let provided = io_data.mBuffers[0].mData;
+                io_data.mBuffers[0].mData =
+                    this.copy_input(num_samples, provided, capacity, size as usize);
             }
 
             io_data.mBuffers[0].mDataByteSize = size;
             // コピー済みのデータをバッファから削除する
             let drain_end = match (packets as usize).checked_mul(channels) {
-                Some(n) if n <= this.pcm_buf.len() => n,
+                Some(n) if n <= this.pending_samples() => n,
                 _ => {
                     *io_number_data_packets = 0;
                     return param_err;
                 }
             };
-            this.pcm_buf.drain(0..drain_end);
+            this.drain_input(drain_end);
         }
         sys::noErr as i32
     }
@@ -715,8 +884,8 @@ pub struct DecoderConfig {
     /// 入力のチャンネル数
     ///
     /// AudioStreamBasicDescription の mChannelsPerFrame として設定される。
-    /// 出力はステレオ（2ch）固定であり、入力チャンネル数と異なる場合は
-    /// AudioConverter が自動的にチャンネルミックスを行う。
+    /// [`Decoder::new`] の出力はステレオ (2ch) の i16 で、[`Decoder::new_f32`] の出力チャンネル数は
+    /// 引数で指定する。入力と異なる場合は AudioConverter がチャンネルミックスを行う。
     /// 0 を指定するとエラーが返る。
     pub input_channels: u8,
 }
@@ -724,7 +893,7 @@ pub struct DecoderConfig {
 /// デコーダー
 ///
 /// AudioConverter を使用して圧縮音声データを PCM にデコードする。
-/// 出力はステレオ（2ch）16bit PCM 固定。
+/// [`Decoder::new`] の出力はステレオ (2ch) の i16 で、[`Decoder::new_f32`] の出力は指定したチャンネル数の f32。
 ///
 /// # スレッド
 ///
@@ -735,7 +904,7 @@ pub struct DecoderConfig {
 /// 1. [`Decoder::new()`] でインスタンスを生成する
 /// 2. [`Decoder::decode()`] で **1 パケット分**の圧縮データを入力する（1 回につき 1 パケット。前のパケットを
 ///    [`Decoder::next_frame()`] で消費するまで、再度 `decode` してはならない）
-/// 3. [`Decoder::next_frame()`] でデコード済み PCM を取り出す（`Ok(None)` になるまで繰り返す）
+/// 3. [`Decoder::next_frame()`] または [`Decoder::next_frame_f32()`] でデコード済み PCM を取り出す（`Ok(None)` になるまで繰り返す）
 /// 4. 複数パケットがある場合は 2〜3 を繰り返す
 /// 5. 全データの入力が完了したら [`Decoder::finish()`] を呼び出す
 /// 6. 残りの PCM を [`Decoder::next_frame()`] で取り出す
@@ -755,6 +924,10 @@ pub struct Decoder {
     packet_desc: Box<sys::AudioStreamPacketDescription>,
     /// 入力のチャンネル数（コールバック内で使用）
     input_channels: u8,
+    /// 出力 PCM のサンプル形式
+    output_format: SampleFormat,
+    /// 出力のチャンネル数
+    output_channels: usize,
     /// 現在の decode_impl 呼び出しですでにパケットを提供したかどうか
     ///
     /// AudioConverterFillComplexBuffer が 1 回の呼び出しでコールバックを複数回呼んだ場合、
@@ -768,8 +941,31 @@ impl Decoder {
     /// デコーダーインスタンスを生成する
     ///
     /// AudioConverterNew で入力（圧縮フォーマット）→ 出力（PCM）のコンバーターを作成する。
-    /// 出力チャネル数はステレオ固定で、サンプルレートは入力と同じとなる。
+    /// 出力チャネル数はステレオ固定で、サンプル形式は i16。サンプルレートは入力と同じとなる。
     pub fn new(config: DecoderConfig) -> Result<Self, Error> {
+        Self::with_output(config, SampleFormat::I16, OUTPUT_CHANNELS)
+    }
+
+    /// f32 のインターリーブ PCM を、指定したチャンネル数で出力するデコーダーを生成する
+    ///
+    /// `output_channels` が 0 のときはエラーを返す。入力チャンネル数と異なる場合は
+    /// AudioConverter がチャンネルミックスを行う。PCM は [`Decoder::next_frame_f32`] で取り出す。
+    pub fn new_f32(config: DecoderConfig, output_channels: u8) -> Result<Self, Error> {
+        if output_channels == 0 {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Decoder::new_f32(output_channels)",
+            });
+        }
+        Self::with_output(config, SampleFormat::F32, output_channels as usize)
+    }
+
+    /// 出力のサンプル形式とチャンネル数を指定してデコーダーを生成する
+    fn with_output(
+        config: DecoderConfig,
+        output_format: SampleFormat,
+        output_channels: usize,
+    ) -> Result<Self, Error> {
         if config.input_sample_rate == 0 {
             return Err(Error {
                 status: -50, // paramErr
@@ -786,8 +982,8 @@ impl Decoder {
         unsafe {
             // 入力フォーマット: 圧縮コーデック
             let mut input_format = audio_stream_basic_description_zeroed();
-            // 出力フォーマット: リニア PCM (i16, インターリーブ, ステレオ)
-            let mut output_format = audio_stream_basic_description_zeroed();
+            // 出力フォーマット: リニア PCM (インターリーブ)
+            let mut output_asbd = audio_stream_basic_description_zeroed();
 
             // 入力フォーマットの設定
             //
@@ -801,25 +997,25 @@ impl Decoder {
             input_format.mBitsPerChannel = 0;
             input_format.mBytesPerPacket = 0;
 
-            // 出力フォーマットの設定（ステレオ 16bit PCM 固定）
-            let output_bytes_per_frame = (OUTPUT_CHANNELS * size_of::<i16>()) as sys::UInt32;
-            output_format.mFormatID = sys::kAudioFormatLinearPCM;
-            output_format.mFormatFlags =
-                sys::kAudioFormatFlagIsSignedInteger | sys::kAudioFormatFlagIsPacked;
-            output_format.mBytesPerPacket = output_bytes_per_frame;
-            output_format.mFramesPerPacket = 1;
-            output_format.mBytesPerFrame = output_bytes_per_frame;
-            output_format.mChannelsPerFrame = OUTPUT_CHANNELS as sys::UInt32;
-            output_format.mBitsPerChannel = 16; // i16 = 16 bits per sample
+            // 出力フォーマットの設定
+            let output_bytes_per_frame =
+                (output_channels * output_format.bytes_per_sample()) as sys::UInt32;
+            output_asbd.mFormatID = sys::kAudioFormatLinearPCM;
+            output_asbd.mFormatFlags = output_format.pcm_format_flags();
+            output_asbd.mBytesPerPacket = output_bytes_per_frame;
+            output_asbd.mFramesPerPacket = 1;
+            output_asbd.mBytesPerFrame = output_bytes_per_frame;
+            output_asbd.mChannelsPerFrame = output_channels as sys::UInt32;
+            output_asbd.mBitsPerChannel = output_format.bits_per_channel();
 
             // 出力サンプルレートは入力に合わせる
             //
             // 固定値にすると AudioConverter がリサンプリングを行い、
             // デコード後の音声が変になることがあるため。
-            output_format.mSampleRate = config.input_sample_rate as f64;
+            output_asbd.mSampleRate = config.input_sample_rate as f64;
 
             let mut converter = std::ptr::null_mut();
-            let status = sys::AudioConverterNew(&input_format, &output_format, &mut converter);
+            let status = sys::AudioConverterNew(&input_format, &output_asbd, &mut converter);
             Error::check(status, "AudioConverterNew")?;
 
             Ok(Self {
@@ -833,6 +1029,8 @@ impl Decoder {
                     mDataByteSize: 0,
                 }),
                 input_channels: config.input_channels,
+                output_format,
+                output_channels,
                 packet_provided_in_this_fill: false,
             })
         }
@@ -870,16 +1068,55 @@ impl Decoder {
     /// `Ok(Some(pcm))` が返される間はこのメソッドをループして呼び出す。
     /// `Ok(None)` が返されたら、それ以上デコード結果がないことを意味する。
     ///
-    /// 返される `Vec<i16>` はインターリーブ形式のステレオ PCM データ。
+    /// 返される `Vec<i16>` はインターリーブ形式の PCM。チャンネル数は生成時の出力チャンネル数で、
+    /// [`Decoder::new`] ではステレオ。
+    /// [`Decoder::new_f32`] で作ったデコーダーに対して呼ぶと [`Error`] を返す。その場合は入力を消費しない。
     ///
     /// エラー時には当該パケットが消費されたか否かに関わらず入力バッファがクリアされ
     /// （消費状況は不明）、以降は新しいパケットの [`Decoder::decode()`] から再開できる。
     pub fn next_frame(&mut self) -> Result<Option<Vec<i16>>, Error> {
-        self.decode_impl()
+        if self.output_format != SampleFormat::I16 {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Decoder::next_frame(sample format)",
+            });
+        }
+        let Some(raw) = self.decode_impl()? else {
+            return Ok(None);
+        };
+        let mut pcm = Vec::new();
+        for chunk in raw.chunks_exact(size_of::<i16>()) {
+            pcm.push(i16::from_ne_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(Some(pcm))
+    }
+
+    /// デコードされた f32 PCM を取得する
+    ///
+    /// [`Decoder::new_f32`] で作ったデコーダーに対して使う。返される `Vec<f32>` はインターリーブ形式で、
+    /// チャンネル数は `output_channels`。
+    /// [`Decoder::new`] で作ったデコーダーに対して呼ぶと [`Error`] を返す。その場合は入力を消費しない。
+    pub fn next_frame_f32(&mut self) -> Result<Option<Vec<f32>>, Error> {
+        if self.output_format != SampleFormat::F32 {
+            return Err(Error {
+                status: sys::kAudio_ParamError,
+                function: "Decoder::next_frame_f32(sample format)",
+            });
+        }
+        let Some(raw) = self.decode_impl()? else {
+            return Ok(None);
+        };
+        let mut pcm = Vec::new();
+        for chunk in raw.chunks_exact(size_of::<f32>()) {
+            pcm.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(Some(pcm))
     }
 
     /// AudioConverterFillComplexBuffer を呼び出してデコードを実行する
-    fn decode_impl(&mut self) -> Result<Option<Vec<i16>>, Error> {
+    ///
+    /// 返るバイト列は出力サンプル形式のネイティブエンディアン PCM。
+    fn decode_impl(&mut self) -> Result<Option<Vec<u8>>, Error> {
         // 1 回の AudioConverterFillComplexBuffer 呼び出し内で
         // 同じパケットを複数回提供しないようにリセットする
         self.packet_provided_in_this_fill = false;
@@ -889,16 +1126,17 @@ impl Decoder {
             return Ok(None);
         }
 
-        // 出力バッファ: ステレオ PCM (DECODE_BUF_FRAMES フレーム分)
-        let mut pcm_buf = vec![0i16; DECODE_BUF_FRAMES * OUTPUT_CHANNELS];
+        // 出力バッファ: DECODE_BUF_FRAMES フレーム分。サンプル形式とチャンネル数は生成時の指定
+        let sample_bytes = self.output_format.bytes_per_sample();
+        let mut pcm_buf = vec![0u8; DECODE_BUF_FRAMES * self.output_channels * sample_bytes];
 
         let mut io_packets = DECODE_BUF_FRAMES as u32;
 
         let mut output_buffer_list = audio_buffer_list_placeholder();
         output_buffer_list.mNumberBuffers = 1;
-        output_buffer_list.mBuffers[0].mNumberChannels = OUTPUT_CHANNELS as sys::UInt32;
+        output_buffer_list.mBuffers[0].mNumberChannels = self.output_channels as sys::UInt32;
         output_buffer_list.mBuffers[0].mData = pcm_buf.as_mut_ptr().cast();
-        output_buffer_list.mBuffers[0].mDataByteSize = (pcm_buf.len() * size_of::<i16>()) as u32;
+        output_buffer_list.mBuffers[0].mDataByteSize = pcm_buf.len() as u32;
 
         let status = unsafe {
             sys::AudioConverterFillComplexBuffer(
@@ -928,25 +1166,23 @@ impl Decoder {
         }
 
         let byte_size = output_buffer_list.mBuffers[0].mDataByteSize as usize;
-        let pcm_max_bytes = pcm_buf.len().saturating_mul(size_of::<i16>());
-        if byte_size > pcm_max_bytes {
+        if byte_size > pcm_buf.len() {
             return Err(Error {
                 status: sys::kAudio_ParamError,
                 function: "Decoder::decode_impl(mDataByteSize)",
             });
         }
-        if !byte_size.is_multiple_of(size_of::<i16>()) {
+        if !byte_size.is_multiple_of(sample_bytes) {
             return Err(Error {
                 status: sys::kAudio_ParamError,
                 function: "Decoder::decode_impl(mDataByteSize alignment)",
             });
         }
-        let size = byte_size / size_of::<i16>();
-        if size == 0 {
+        if byte_size == 0 {
             return Ok(None);
         }
 
-        pcm_buf.truncate(size);
+        pcm_buf.truncate(byte_size);
         Ok(Some(pcm_buf))
     }
 
@@ -977,6 +1213,14 @@ impl Decoder {
             }
             let this: &mut Decoder = &mut *(in_user_data as *mut Decoder);
 
+            // 要求が 0 パケットのときはデータを指さない。
+            // 指したうえで提供済みにすると、decode_impl が入力を捨てる。
+            let requested_packets = *io_number_data_packets;
+            if requested_packets == 0 {
+                *io_number_data_packets = 0;
+                return sys::noErr as i32;
+            }
+
             // 同じ decode_impl 呼び出し内で既にパケットを提供済みの場合、
             // 残っている encoded_buf を誤って再提供しないように追加入力不足を通知する。
             if this.packet_provided_in_this_fill {
@@ -993,8 +1237,6 @@ impl Decoder {
                 }
                 return K_NO_MORE_INPUT;
             }
-
-            let requested_packets = *io_number_data_packets;
 
             if this.encoded_buf.is_empty() {
                 if this.eos {
@@ -1207,5 +1449,253 @@ mod tests {
             .find(|c| c.codec == AudioCodecType::Opus)
             .unwrap();
         assert!(opus.decoding.supported);
+    }
+
+    /// コールバックへ渡す入力バッファを作る。
+    fn input_buffer_list(data: *mut std::ffi::c_void, capacity: u32) -> sys::AudioBufferList {
+        let mut list = super::audio_buffer_list_placeholder();
+        list.mNumberBuffers = 1;
+        list.mBuffers[0].mNumberChannels = TEST_CHANNELS as sys::UInt32;
+        list.mBuffers[0].mData = data;
+        list.mBuffers[0].mDataByteSize = capacity;
+        list
+    }
+
+    /// 容量不足のとき、変換器のバッファへ書き込まず scratch_buf へコピーする。
+    #[test]
+    fn encoder_callback_uses_scratch_when_converter_buffer_is_too_small() {
+        let mut encoder =
+            Encoder::new(encoder_config(Some(128_000))).expect("エンコーダーを作れること");
+        // 2 フレーム * 2ch。要求 2 パケットだと書き込み量は 8 バイト
+        let pcm = [1i16, 2, 3, 4];
+        let packets_requested = 2u32;
+        let write_size = packets_requested * TEST_CHANNELS as u32 * size_of::<i16>() as u32;
+
+        for capacity in [0, write_size - 1] {
+            encoder.pcm_buf = pcm.to_vec();
+            encoder.scratch_buf.clear();
+            let mut converter_buf = [0xABu8; 8];
+            let mut packets = packets_requested;
+            let mut list = input_buffer_list(converter_buf.as_mut_ptr().cast(), capacity);
+            let status = unsafe {
+                Encoder::callback(
+                    std::ptr::null_mut(),
+                    &mut packets,
+                    &mut list,
+                    std::ptr::null_mut(),
+                    (&mut encoder as *mut Encoder).cast(),
+                )
+            };
+            assert_eq!(
+                status,
+                sys::noErr as i32,
+                "容量 {capacity} でもコールバックは成功すること"
+            );
+            assert_eq!(
+                converter_buf, [0xABu8; 8],
+                "容量 {capacity} の変換器バッファへ書き込まないこと"
+            );
+            assert_eq!(
+                encoder.scratch_buf, pcm,
+                "容量 {capacity} では PCM を scratch_buf へコピーすること"
+            );
+            assert_eq!(
+                list.mBuffers[0].mData,
+                encoder.scratch_buf.as_mut_ptr().cast(),
+                "容量 {capacity} では scratch_buf を入力として渡すこと"
+            );
+            assert_eq!(list.mBuffers[0].mDataByteSize, write_size);
+            assert!(
+                encoder.pcm_buf.is_empty(),
+                "提供した PCM はバッファから取り除くこと"
+            );
+        }
+    }
+
+    /// finish 後の encode は入力を捨てずエラーにする。
+    #[test]
+    fn encode_after_finish_returns_error_without_changing_pcm() {
+        let mut encoder =
+            Encoder::new(encoder_config(Some(128_000))).expect("エンコーダーを作れること");
+        encoder
+            .encode(&[0; 1024 * TEST_CHANNELS as usize])
+            .expect("finish 前の encode は成功すること");
+        encoder.finish().expect("finish は成功すること");
+        while encoder.next_frame().is_some() {}
+        let before = encoder.pcm_buf.clone();
+        let error = encoder
+            .encode(&[1, 2, 3, 4])
+            .expect_err("finish 後の encode はエラーになること");
+        assert!(
+            error.to_string().contains("Encoder::encode(finished)"),
+            "エラーは finish 後の encode であることを示すこと: {error}"
+        );
+        assert_eq!(
+            encoder.pcm_buf, before,
+            "finish 後の encode は PCM バッファを変更しないこと"
+        );
+        assert!(
+            encoder.next_frame().is_none(),
+            "finish 後の encode はフレームを増やさないこと"
+        );
+    }
+
+    /// 要求 0 パケットでは入力を提供済みにしない。
+    #[test]
+    fn decoder_callback_zero_packet_request_does_not_provide_input() {
+        let mut decoder = Decoder::new(DecoderConfig {
+            codec: DecoderCodec::AacLc,
+            input_sample_rate: TEST_SAMPLE_RATE,
+            input_channels: TEST_CHANNELS,
+        })
+        .expect("デコーダーを作れること");
+        decoder.encoded_buf = b"packet".to_vec();
+        decoder.packet_provided_in_this_fill = false;
+
+        let mut sentinel = [0xABu8; 4];
+        let sentinel_ptr = sentinel.as_mut_ptr().cast();
+        let mut packets = 0u32;
+        let mut list = input_buffer_list(sentinel_ptr, 99);
+        let mut description: *mut sys::AudioStreamPacketDescription = std::ptr::null_mut();
+        let status = unsafe {
+            Decoder::callback(
+                std::ptr::null_mut(),
+                &mut packets,
+                &mut list,
+                &mut description,
+                (&mut decoder as *mut Decoder).cast(),
+            )
+        };
+        assert_eq!(
+            status,
+            sys::noErr as i32,
+            "要求 0 パケットは成功として返すこと"
+        );
+        assert_eq!(packets, 0, "提供するパケット数は 0 のままであること");
+        assert_eq!(
+            list.mBuffers[0].mData, sentinel_ptr,
+            "入力バッファのポインタを変えないこと"
+        );
+        assert_eq!(
+            list.mBuffers[0].mDataByteSize, 99,
+            "入力バッファのサイズを変えないこと"
+        );
+        assert_eq!(sentinel, [0xABu8; 4], "入力バッファの中身を変えないこと");
+        assert!(description.is_null(), "パケット記述を設定しないこと");
+        assert!(
+            !decoder.packet_provided_in_this_fill,
+            "提供済みフラグを立てないこと"
+        );
+        assert_eq!(decoder.encoded_buf, b"packet", "入力パケットを捨てないこと");
+    }
+
+    /// f32 のモノラルとステレオで、デコード結果のチャンネル数が入力と一致する。
+    #[test]
+    fn f32_roundtrip_keeps_channel_count() {
+        for channels in [1u8, 2] {
+            let mut encoder = Encoder::new_f32(EncoderConfig {
+                codec: EncoderCodec::AacLc,
+                sample_rate: TEST_SAMPLE_RATE,
+                channels,
+                bitrate: Some(128_000),
+                bitrate_control_mode: None,
+                codec_quality: None,
+                vbr_quality: None,
+            })
+            .expect("f32 エンコーダーを作れること");
+            let input_frames = 2048;
+            let mut pcm = Vec::new();
+            for frame in 0..input_frames {
+                let sample = (2.0 * std::f32::consts::PI * 440.0 * frame as f32
+                    / TEST_SAMPLE_RATE as f32)
+                    .sin()
+                    * 0.5;
+                for channel in 0..channels {
+                    let scale = if channel == 0 { 1.0 } else { 0.25 };
+                    pcm.push(sample * scale);
+                }
+            }
+            encoder
+                .encode_f32(&pcm)
+                .expect("f32 をエンコードできること");
+            encoder
+                .finish()
+                .expect("エンコーダーの finish ができること");
+            let mut packets = Vec::new();
+            while let Some(frame) = encoder.next_frame() {
+                packets.push(frame.data);
+            }
+            assert!(
+                !packets.is_empty(),
+                "{channels}ch のエンコードでパケットが出ること"
+            );
+
+            let config = DecoderConfig {
+                codec: DecoderCodec::AacLc,
+                input_sample_rate: TEST_SAMPLE_RATE,
+                input_channels: channels,
+            };
+            let mut decoder =
+                Decoder::new_f32(config.clone(), channels).expect("f32 デコーダーを作れること");
+            let mut decoded_len = 0usize;
+            for packet in &packets {
+                decoder.decode(packet).expect("パケットを渡せること");
+                while let Some(frame) = decoder.next_frame_f32().expect("デコードできること")
+                {
+                    assert_eq!(
+                        frame.len() % channels as usize,
+                        0,
+                        "1 回の出力はチャンネル数の倍数であること"
+                    );
+                    decoded_len += frame.len();
+                }
+            }
+            decoder.finish().expect("デコーダーの finish ができること");
+            while let Some(frame) = decoder
+                .next_frame_f32()
+                .expect("finish 後もデコードできること")
+            {
+                assert_eq!(frame.len() % channels as usize, 0);
+                decoded_len += frame.len();
+            }
+            assert!(decoded_len > 0, "{channels}ch のデコード結果があること");
+            assert_eq!(
+                decoded_len % channels as usize,
+                0,
+                "全体のサンプル数はチャンネル数の倍数であること"
+            );
+
+            // 同じパケットを 2 倍のチャンネル数で出すと、フレーム数が同じならサンプル数は 2 倍になる。
+            // 出力チャンネル数の指定が無視されて常にステレオなら、この比にならない。
+            if channels == 1 {
+                let mut stereo =
+                    Decoder::new_f32(config, 2).expect("2ch の f32 デコーダーを作れること");
+                let mut stereo_len = 0usize;
+                for packet in &packets {
+                    stereo
+                        .decode(packet)
+                        .expect("2ch デコーダーへパケットを渡せること");
+                    while let Some(frame) =
+                        stereo.next_frame_f32().expect("2ch でデコードできること")
+                    {
+                        stereo_len += frame.len();
+                    }
+                }
+                stereo
+                    .finish()
+                    .expect("2ch デコーダーの finish ができること");
+                while let Some(frame) = stereo
+                    .next_frame_f32()
+                    .expect("2ch の finish 後もデコードできること")
+                {
+                    stereo_len += frame.len();
+                }
+                assert_eq!(
+                    stereo_len,
+                    decoded_len * 2,
+                    "モノラルのパケットを 2ch でデコードするとサンプル数が 2 倍であること"
+                );
+            }
+        }
     }
 }

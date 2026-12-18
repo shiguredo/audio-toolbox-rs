@@ -92,6 +92,9 @@ while let Some(frame) = encoder.next_frame() {
 
 // 残りのフレームをフラッシュ
 encoder.finish()?;
+
+// f32 のインターリーブ PCM を入力にする場合は new_f32 / encode_f32 を使う。
+// デコード結果を入力と同じチャンネル数の f32 で得る場合は Decoder::new_f32 と next_frame_f32 を使う。
 while let Some(frame) = encoder.next_frame() {
     println!("flushed bytes: {}", frame.data.len());
 }

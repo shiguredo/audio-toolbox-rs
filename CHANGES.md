@@ -11,6 +11,21 @@
 
 ## develop
 
+- [ADD] f32 の PCM を入出力できるようにする
+  - `Encoder::new_f32` / `Encoder::encode_f32` を追加する
+  - `Decoder::new_f32` / `Decoder::next_frame_f32` を追加する。出力チャンネル数は引数で指定する
+  - @voluntas
+- [FIX] `Encoder::finish` 後に `encode` を呼んだ場合にエラーを返すようにする
+  - 終端後の入力はフレームにならず、バッファへ追加せずに捨てていた
+  - @voluntas
+- [FIX] 変換器が用意した入力バッファの容量を検査し、容量不足時は自前バッファを使うようにする
+  - `mData` が非 null でも `mDataByteSize` が書き込み量未満なら変換器のバッファへ書き込まない
+  - @voluntas
+- [FIX] `AudioConverterFillComplexBuffer` が入力不足と同時に返した部分出力を破棄しないようにする
+  - 出力サイズが 0 のときはフレームを返さない
+  - @voluntas
+- [FIX] `Decoder` のコールバックが 0 パケットを要求された場合に、入力パケットを提供済みとして扱わないようにする
+  - @voluntas
 - [FIX] Decoder のコールバックが 1 回の AudioConverterFillComplexBuffer 呼び出しで同じパケットを複数回返していた不具合を修正する
   - `Decoder` に `packet_provided_in_this_fill` フラグを追加し、1 回の `AudioConverterFillComplexBuffer` 呼び出し内で同じ入力パケットを 2 回目以降に提供しないようにする
   - `finish()` 後かつ入力が空の場合は `AudioConverterFillComplexBuffer` を呼ばずに `Ok(None)` を早期リターンし、ストリーム終端を誤って通知することによる `-50` エラーを防ぐ

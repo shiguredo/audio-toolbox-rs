@@ -13,9 +13,9 @@ Apple の [Audio Toolbox] を利用した音声エンコーダー / デコーダ
 
 - **macOS 専用**: Apple の [AudioConverter] API を直接利用するため macOS でしか動作しない
 - **ビルド時バインディング生成**: ビルド時に Xcode の SDK ヘッダーを参照して `bindgen` でバインディングを自動生成する
-- **AAC-LC エンコード**: 入力 PCM (i16 インターリーブ) を AAC-LC にエンコード
+- **AAC-LC エンコード**: 入力 PCM (i16 または f32 のインターリーブ) を AAC-LC にエンコード
 - **マルチコーデックデコード**: AAC-LC / MP3 / Opus に対応
-- **出力 PCM 固定**: デコーダー出力は常にステレオ (2ch) 16bit PCM
+- **デコーダー出力**: `Decoder::new` はステレオ (2ch) の i16。`Decoder::new_f32` は指定したチャンネル数の f32
 - **コーデック情報照会**: [`supported_codecs()`] でシステムが対応するコーデックとビットレート制御モードを取得
 
 [AudioConverter]: https://developer.apple.com/documentation/audiotoolbox/audio_converter
@@ -47,7 +47,7 @@ Apple の [Audio Toolbox] を利用した音声エンコーダー / デコーダ
 
 | 型 | 説明 | 主要メソッド / フィールド |
 |----|------|---------------------------|
-| `Encoder` | AudioConverter による PCM → 圧縮データのエンコーダー (`!Send`) | `new(EncoderConfig)` (Result), `encode(&[i16])` (Result), `finish()` (Result), `next_frame() -> Option<EncodedFrame>` |
+| `Encoder` | AudioConverter による PCM → 圧縮データのエンコーダー (`!Send`) | `new` / `new_f32` (Result), `encode(&[i16])` / `encode_f32(&[f32])` (Result), `finish()` (Result), `next_frame() -> Option<EncodedFrame>`。`finish` 後の `encode` / `encode_f32` は `Error` |
 | `EncoderCodec` | エンコード対象コーデック (`#[non_exhaustive]` ではない) | `AacLc` |
 | `EncoderConfig` | エンコーダー設定 (`Debug + Clone`) | `codec`, `sample_rate`, `channels`, `bitrate`, `bitrate_control_mode`, `codec_quality`, `vbr_quality` |
 | `BitRateControlMode` | ビットレート制御モード | `Constant`, `LongTermAverage`, `VariableConstrained`, `Variable` |
@@ -60,11 +60,11 @@ Apple の [Audio Toolbox] を利用した音声エンコーダー / デコーダ
 
 | 型 | 説明 | 主要メソッド / フィールド |
 |----|------|---------------------------|
-| `Decoder` | AudioConverter による圧縮データ → PCM のデコーダー (`!Send`) | `new(DecoderConfig)` (Result), `decode(&[u8])` (Result), `finish()` (Result), `next_frame() -> Result<Option<Vec<i16>>, Error>` |
+| `Decoder` | AudioConverter による圧縮データ → PCM のデコーダー (`!Send`) | `new` はステレオ i16、`new_f32(config, channels)` は指定チャンネルの f32。`decode` / `finish` / `next_frame` / `next_frame_f32` |
 | `DecoderCodec` | デコード対象コーデック | `AacLc`, `Mp3`, `Opus` |
 | `DecoderConfig` | デコーダー設定 (`Debug + Clone`) | `codec`, `input_sample_rate`, `input_channels` |
 
-`Decoder::new` は `input_sample_rate == 0` / `input_channels == 0` を `Error { status: -50, function: "Decoder::new(...)" }` で拒否する。出力サンプルレートは入力と同じ値 (リサンプリングなし)。出力チャンネル数はステレオ固定で、入力がモノラルの場合は AudioConverter が自動でアップミックスする。
+`Decoder::new` は `input_sample_rate == 0` / `input_channels == 0` を `Error { status: -50, function: "Decoder::new(...)" }` で拒否する。出力サンプルレートは入力と同じ値 (リサンプリングなし)。`Decoder::new` の出力はステレオ i16 で、入力がモノラルの場合は AudioConverter がアップミックスする。`Decoder::new_f32` は出力チャンネル数を引数で指定し、0 はエラーになる。
 
 `Decoder::decode` は **1 回につき 1 パケット**を渡す API。前のパケットが `next_frame()` で消費されていない状態で再度 `decode` を呼ぶと `Error { status: -50, function: "Decoder::decode(previous packet not consumed)" }` を返す (連結による誤デコードを防ぐ)。ただし**空スライス `&[]` の `decode` は内部バッファを変更しないため**、続けて別の `decode` が可能。`next_frame()` がエラーを返した場合でも入力パケットは破棄され、以降は新しいパケットの `decode` から再開できる。
 
@@ -94,12 +94,12 @@ Apple の [Audio Toolbox] を利用した音声エンコーダー / デコーダ
 
 ### エンコーダー入力
 
-- フォーマット: リニア PCM (`kAudioFormatLinearPCM`)
-- フラグ: `kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked`
-- サンプル型: `i16` インターリーブ
-- ビット深度: 16
+- フォーマット: リニア PCM (`kAudioFormatLinearPCM`)、インターリーブ
+- `Encoder::new` / `encode`: `kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked`、`i16`、16 bit
+- `Encoder::new_f32` / `encode_f32`: `kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked`、`f32`、32 bit
 - サンプルレート: `EncoderConfig::sample_rate`
 - チャンネル数: `EncoderConfig::channels`
+- `finish` 後の `encode` / `encode_f32` は入力を追加せず `Error` を返す
 
 ### エンコーダー出力 (AAC-LC)
 
@@ -116,14 +116,13 @@ Apple の [Audio Toolbox] を利用した音声エンコーダー / デコーダ
 | MP3 | `kAudioFormatMPEGLayer3` | 0 | 1152 |
 | Opus | `kAudioFormatOpus` | 0 | 0 (可変長) |
 
-### デコーダー出力 (固定)
+### デコーダー出力
 
-- フォーマット: リニア PCM (`kAudioFormatLinearPCM`)
-- フラグ: `kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked`
-- サンプル型: `i16` インターリーブ
-- ビット深度: 16
+- フォーマット: リニア PCM (`kAudioFormatLinearPCM`)、インターリーブ
+- `Decoder::new` / `next_frame`: ステレオ i16 (`kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked`)
+- `Decoder::new_f32` / `next_frame_f32`: 引数のチャンネル数の f32 (`kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked`)
 - サンプルレート: 入力と同じ (リサンプリングなし)
-- チャンネル数: 2 (ステレオ固定)
+- 入力と出力のチャンネル数が異なる場合は AudioConverter がミックスする
 
 ## コード例
 
@@ -260,7 +259,7 @@ AAC エンコーダーはエンコーダー内部のプライミング (先頭�
 
 | 定数 | 値 | 用途 |
 |------|----|------|
-| `OUTPUT_CHANNELS` | 2 | デコーダー出力チャンネル数 (ステレオ固定) |
+| `OUTPUT_CHANNELS` | 2 | `Decoder::new` の出力チャンネル数 (ステレオ固定)。`new_f32` は引数を使う |
 | `K_NO_MORE_INPUT` | 12345 | コールバック内で「入力データ不足」を AudioConverter に通知する独自エラーコード |
 | `ENCODE_BUF_SIZE` | 4096 | エンコード結果を格納する一時バッファサイズ (バイト) |
 | `DECODE_BUF_FRAMES` | 5760 | デコード時の出力バッファサイズ (フレーム)。Opus の最大パケット (48 kHz × 120 ms = 5760 フレーム、RFC 6716 §2.1.4) を覆える値 |
@@ -322,7 +321,7 @@ AAC-LC 48 kHz ステレオ用の `AudioSpecificConfig` (`0x11, 0x90`) を直接�
 - **macOS 専用**: `compile_error!("this crate only supports macOS")` でビルドを禁止している (`cfg(doc)` 時は除外)。
 - **AudioConverter スコープ**: AudioConverter API がサポートしないコーデックは扱えない。例として **FLAC は AudioConverter では非対応** のため `DecoderCodec` に含まれない (ExtAudioFile API が必要)。
 - **エンコードは AAC-LC のみ**: `EncoderCodec` は `AacLc` の 1 種類のみ。HE-AAC / Opus / FLAC 等のエンコードは未対応。
-- **出力は常にステレオ 16bit PCM**: モノラル出力やビット深度 24/32 の取得には対応していない。
+- **`Decoder::new` の出力はステレオ i16**: チャンネル数を指定した f32 出力は `Decoder::new_f32` と `next_frame_f32` を使う。24bit 整数には対応していない。
 - **コンテナ非対応**: AudioConverter は MP4 / ADTS / Ogg 等のコンテナを扱わない。コンテナの解析・生成は呼び出し側 (例: `shiguredo_mp4`) で行う。
 - **`bitrate_control_modes` のプローブ前提**: `supported_codecs()` が返すビットレート制御モードは「48 kHz ステレオの代表的な設定で AudioConverter を作成して `AudioConverterSetProperty` を試した結果」であり、別のサンプルレート / チャンネル数で同じモードが使えるとは限らない。
 - **Opus エンコード対応の OS 依存性**: `supported_codecs()` で得られる Opus のエンコード可否は OS バージョンに依存するため、本クレートのテストでも encode 側は検証していない。
